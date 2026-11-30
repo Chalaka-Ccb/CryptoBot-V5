@@ -7,6 +7,7 @@ from core.models.signal import (
 
 from indicators.bollinger_bands import calculate_bollinger_bands
 from indicators.volume import calculate_volume_sma
+from indicators.ema import calculate_ema
 
 from strategies.bollinger.config import BollingerConfig
 
@@ -52,11 +53,37 @@ class BollingerSqueezeStrategy:
 
     name = "bollinger_squeeze"
 
-    def __init__(self, config: BollingerConfig | None = None):
+    def __init__(
+        self,
+        config: BollingerConfig | None = None,
+        use_body_filter: bool = False,
+        use_ema_filter: bool = True,
+        ema_period: int = 200,
+        allow_long: bool = False,
+        allow_short: bool = True,
+        min_body_ratio: float = 0.60,
+        volume_multiplier: float = 1.5,
+    ):
+        if not 0.0 <= min_body_ratio <= 1.0:
+            raise ValueError("min_body_ratio must be between 0 and 1")
+        if volume_multiplier <= 0:
+            raise ValueError("volume_multiplier must be positive")
+        if ema_period <= 0:
+            raise ValueError("ema_period must be positive")
+        if not allow_long and not allow_short:
+            raise ValueError("At least one trade direction must be enabled")
+        self.allow_long = allow_long
+        self.allow_short = allow_short
+        self.use_ema_filter = use_ema_filter
+        self.ema_period = ema_period
         self.config = config or BollingerConfig()
+        self.use_body_filter = use_body_filter
+        self.min_body_ratio = min_body_ratio
+        self.volume_multiplier = volume_multiplier
         self._cache_key: tuple[int, int] | None = None
         self._bands = []
         self._volume_sma = []
+        self._ema_values = []
 
     def _indicators(self, candles: list[Candle]):
         """
@@ -77,6 +104,7 @@ class BollingerSqueezeStrategy:
                 candles,
                 period=self.config.squeeze_volume_period,
             )
+            self._ema_values = calculate_ema(candles, period=self.ema_period) if self.use_ema_filter else []
             self._cache_key = key
 
         return self._bands, self._volume_sma
@@ -145,10 +173,19 @@ class BollingerSqueezeStrategy:
         # -----------------------------------
 
         high_volume = (
-            current.volume > preceding_volume_sma
+            current.volume > preceding_volume_sma * self.volume_multiplier
         )
 
         if not high_volume:
+            return None
+
+        # Filter weak breakout bodies without changing risk or execution.
+        candle_range = current.high - current.low
+        body_ratio = (
+            abs(current.close - current.open) / candle_range
+            if candle_range > 0 else 0.0
+        )
+        if self.use_body_filter and body_ratio < self.min_body_ratio:
             return None
 
         # -----------------------------------
@@ -159,7 +196,14 @@ class BollingerSqueezeStrategy:
             current.close > previous_band.upper
         )
 
-        if bullish_breakout:
+        if self.allow_long and bullish_breakout and (
+            not self.use_ema_filter or (
+                self._ema_values[index] is not None
+                and current.close > self._ema_values[index]
+            )
+        ) and (
+            not self.use_body_filter or current.close > current.open
+        ):
 
             return TradingSignal(
                 strategy=self.name,
@@ -168,6 +212,13 @@ class BollingerSqueezeStrategy:
                 entry_timing=EntryTiming.BREAKOUT,
                 trigger_price=current.high,
                 stop_loss=current_band.middle,
+                diagnostics={"previous_bandwidth": previous_band.bandwidth,
+                             "current_bandwidth": current_band.bandwidth,
+                             "minimum_bandwidth": minimum_bandwidth,
+                             "volume": current.volume, "preceding_volume_sma": preceding_volume_sma,
+                             "previous_upper_band": previous_band.upper,
+                             "previous_lower_band": previous_band.lower,
+                             "current_middle_band": current_band.middle},
                 reason=(
                     "Bollinger squeeze followed by "
                     "bullish close above the narrowed upper band "
@@ -183,7 +234,14 @@ class BollingerSqueezeStrategy:
             current.close < previous_band.lower
         )
 
-        if bearish_breakout:
+        if self.allow_short and bearish_breakout and (
+            not self.use_ema_filter or (
+                self._ema_values[index] is not None
+                and current.close < self._ema_values[index]
+            )
+        ) and (
+            not self.use_body_filter or current.close < current.open
+        ):
 
             return TradingSignal(
                 strategy=self.name,
@@ -192,6 +250,13 @@ class BollingerSqueezeStrategy:
                 entry_timing=EntryTiming.BREAKOUT,
                 trigger_price=current.low,
                 stop_loss=current_band.middle,
+                diagnostics={"previous_bandwidth": previous_band.bandwidth,
+                             "current_bandwidth": current_band.bandwidth,
+                             "minimum_bandwidth": minimum_bandwidth,
+                             "volume": current.volume, "preceding_volume_sma": preceding_volume_sma,
+                             "previous_upper_band": previous_band.upper,
+                             "previous_lower_band": previous_band.lower,
+                             "current_middle_band": current_band.middle},
                 reason=(
                     "Bollinger squeeze followed by "
                     "bearish close below the narrowed lower band "

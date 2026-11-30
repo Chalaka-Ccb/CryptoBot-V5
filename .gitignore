@@ -1,1 +1,11 @@
-(empty)
+__pycache__/
+*.py[cod]
+.venv/
+.idea/
+.env
+*.env
+logs/
+data/
+STOP
+FLATTEN
+LOCKED
